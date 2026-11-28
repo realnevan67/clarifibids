@@ -23,7 +23,7 @@ for number, page in enumerate(pages, 1):
 
 ### 1b. Attach audience roles and split into chunks
 
-Python checks source-specific rules and validated Groq labels before splitting. Each fragment inherits the passage's roles and keeps its page, FAQ entry, or OCR locator. `GENERAL` is available to all procurement roles. The support SOP is Admin-only. The limit is **360 BGE tokenizer tokens**, with **24 tokens of overlap** between fragments of long passages. [Audience resolution](backend/app/services/ingestion/audience_review.py#L93) · [Token boundaries and overlap](backend/app/services/ingestion/manual_corpus.py#L291-L317)
+Groq reads eligible extracted passages before Python splits them and suggests audiences with supporting quotes. Python checks that the quote appears in the passage and that the proposed roles fit the manual's scope. The indexer can apply known source-specific rules or the reviewed fallback scope. Each fragment inherits the passage's roles and keeps its page, FAQ entry, or OCR locator. `GENERAL` is available to all procurement roles. The support SOP is Admin-only. The limit is **360 BGE tokenizer tokens**, with **24 tokens of overlap** between fragments of long passages. [Verify Groq's role suggestions](backend/label_audiences.py#L51) · [Resolve a passage's final audience](backend/app/services/ingestion/manual_corpus.py#L402-L415) · [Token boundaries and overlap](backend/app/services/ingestion/manual_corpus.py#L291-L317)
 
 ```python
 for fragment in split_text(passage.content, tokenizer, 360):
@@ -47,7 +47,7 @@ def embed_batch(self, texts: List[str]) -> List[List[float]]:
 
 ### 1d. Publish the index to PostgreSQL
 
-The writes link each file to its chunks and each chunk to its `vector(384)` embedding. The database also creates an HNSW cosine index. The application can use an exact sort when ranking with other signals. The current corpus and base graph are published in one transaction, with superseded data retired in that transaction. [Create document row](backend/app/services/ingestion/manual_corpus.py#L458-L469) · [Write chunk and vector rows](backend/app/services/ingestion/manual_corpus.py#L493-L518) · [Vector column](backend/app/models/__init__.py#L201) · [Commit the index](backend/app/services/ingestion/manual_corpus.py#L559-L565) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
+Python writes the rows that link each file to its chunks and each chunk to its `vector(384)` embedding. The database also creates an HNSW cosine index. The application can use an exact sort when ranking with other signals. The current corpus and base graph are published in one transaction, with superseded data retired in that transaction. [Create document row](backend/app/services/ingestion/manual_corpus.py#L458-L469) · [Write chunk and vector rows](backend/app/services/ingestion/manual_corpus.py#L493-L518) · [Vector column](backend/app/models/__init__.py#L201) · [Commit the index](backend/app/services/ingestion/manual_corpus.py#L559-L565) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
 
 ```python
 session.add(chunk)
@@ -64,9 +64,13 @@ session.add(
 
 ## 2. Build the knowledge graph
 
-Python creates the document and excerpt nodes during ingestion, with `CONTAINS` and `NEXT_CHUNK` edges. The graph builder adds role nodes, topic links, and reviewed rules tied to specific source text. Groq also reads eligible native and OCR chunks and proposes topic, issue, procedure, condition, and rule nodes, plus directed edges between them. Python validates each quote, node type, and edge endpoint before publishing. Generated concepts inherit the chunk's audience.
+**Groq proposes semantic nodes and edges. Python creates the graph records and saves them to PostgreSQL.** There are three parts to construction.
 
-For example, **Bid Submission → REQUIRES → Department User Acceptance → SUPPORTED_BY → NDA manual, page 14**. The last edge ties the prerequisite back to the source excerpt. [Base graph](backend/app/services/ingestion/manual_corpus.py#L470) · [Groq graph extraction](backend/app/services/ingestion/llm_graph.py#L203) · [Evidence validation](backend/app/services/ingestion/llm_graph.py#L77) · [Publish nodes and edges](backend/app/services/ingestion/knowledge_ontology.py#L232)
+1. **Python creates the document structure.** Each manual becomes a `DOCUMENT` node and each stored chunk becomes a `CHUNK` node. Python creates `DOCUMENT → CONTAINS → CHUNK` edges and `NEXT_CHUNK` edges between adjacent chunks. It adds topic links from local term rules. [Create the document and chunk graph](backend/app/services/ingestion/manual_corpus.py#L470-L560)
+2. **Python adds reviewed knowledge.** The ontology declares certain concepts and relationships in code. Python publishes them when the expected manual excerpt contains the supporting text. It connects role nodes to authorized concepts with `MAY_ACCESS`. This is where the reviewed **Bid Submission → REQUIRES → Department User Acceptance** relationship comes from. [Reviewed assertions and relationships](backend/app/services/ingestion/knowledge_ontology.py#L279-L306)
+3. **Groq extracts additional knowledge from each eligible chunk.** Python sends the chunk's numbered evidence spans. Groq returns JSON with node names, types, aliases and evidence IDs, plus directed edges with source and target IDs. A node can be a `TOPIC`, `ISSUE`, `PROCEDURE`, `CONDITION`, or `RULE`. For an edge, Groq picks a defined relationship such as `REQUIRES` or `PRECEDES` and identifies a span that supports both ends. Python resolves the evidence IDs to source quotes, validates the types and endpoints, caches the accepted extraction, and publishes the records with the source chunk's permissions. The indexer links each generated node to that chunk with `SUPPORTED_BY`. [Exact Groq instructions](backend/app/services/ingestion/llm_graph.py#L32-L45) · [Send numbered spans](backend/app/services/ingestion/llm_graph.py#L167-L190) · [Validate the returned graph](backend/app/services/ingestion/llm_graph.py#L77-L103) · [Publish Groq concepts and edges](backend/app/services/ingestion/knowledge_ontology.py#L307-L344)
+
+In the NDA example, `SUPPORTED_BY` leads from **Department User Acceptance** to **page 14 of the NDA manual**. That last hop is how the graph points back to the citation.
 
 ```python
 identifiers[concept.id] = identifier
@@ -98,18 +102,22 @@ rag_result: RAGResult = await rag_pipeline.execute(
 )
 ```
 
-Python embeds the question, checks procurement scope, and determines its category and initial depth. Groq can classify the depth by meaning, including paraphrases. Local classification is the fallback. Verified manual workflows can route directly to their source pages. [Initial classification](backend/app/services/classification/query_understanding.py#L117) · [Groq depth classifier](backend/app/services/classification/semantic_routing.py#L37) · [Strategy selection](backend/app/services/retrieval/rag_pipeline.py#L195)
+**Python determines the category and scope. Groq can determine the query depth. Python chooses the retrieval route.**
+
+1. Python embeds the question with BGE, compares it with precomputed category vectors, and uses local terms and similarity checks to decide whether the question is in procurement scope. Out-of-domain requests return the scope message at this point.
+2. For an eligible question, Groq returns a depth such as `Direct`, `Context-dependent`, or `Multi-hop`. This lets a paraphrase influence routing by meaning. If Groq fails, Python keeps its initial depth. A reviewed workflow can use its own routing decision when the required pages are found.
+3. Python maps a direct lookup to Vector RAG and starts other questions with Hybrid RAG. Procedural, multi-source, and multi-hop questions also trigger graph traversal. The route becomes `GRAPH_RAG` when graph evidence survives the merge, and a reviewed workflow or comparison can take precedence. [Python scope and category checks](backend/app/services/classification/query_understanding.py#L117-L166) · [Groq depth JSON and local fallback](backend/app/services/classification/semantic_routing.py#L37) · [Route branches and graph merge](backend/app/services/retrieval/rag_pipeline.py#L250-L312)
 
 ## 4. Retrieve evidence with Vector, Hybrid, or Graph RAG
 
 | Route | What happens |
 | --- | --- |
-| Vector RAG | Embed the query and rank authorized chunks by cosine distance, with a small penalty for short fragments such as bare page headings. |
-| Hybrid RAG | Combine vector similarity with PostgreSQL full-text ranking. |
+| Vector RAG | Python passes the BGE query vector and account role to PostgreSQL. pgvector computes cosine distance against stored chunk vectors, and SQL applies the audience filter and ranking. |
+| Hybrid RAG | The same SQL retrieval adds PostgreSQL full-text ranking, so a chunk can benefit from both semantic similarity and exact procurement terms. |
 | Graph RAG | Try graph retrieval for eligible questions. Groq can pick starting nodes and rank paths from supplied candidates. Python follows stored edges within a hop budget, resolves paths to authorized chunks, and combines graph and vector evidence. |
 | Reviewed workflow or comparison | Fetch supported sections by manual and page. The NDA and Stage 2 comparison requires evidence from both manuals. |
 
-For Graph RAG, Groq picks from a shortlist of existing nodes. Python follows the stored edges and records the path that led to each authorized excerpt. Groq can rerank those existing paths. It can propose new concepts during indexing, but query-time path selection uses the graph already stored in PostgreSQL. [Vector and keyword ranking](backend/app/services/retrieval/rag_pipeline.py#L105) · [Graph traversal](backend/app/services/retrieval/graph_service.py#L187) · [Graph seeds](backend/app/services/retrieval/graph_seeds.py#L37) · [Path ranking](backend/app/services/retrieval/graph_path_ranking.py#L25)
+For Graph RAG, Python loads role-visible nodes, edges, and supporting chunks from PostgreSQL. It scores their supporting text against the query embedding and sends a shortlist of node IDs to Groq. Groq selects starting IDs and Python checks that they exist in the shortlist. Python then traverses directed edges with a queue, avoids cycles on each path, and stops after at most three hops or four for a multi-hop question. Groq can rerank the completed candidate paths. If Groq is unavailable, Python can use similarity-ranked seeds and locally ranked paths. [Vector and keyword ranking](backend/app/services/retrieval/rag_pipeline.py#L105) · [Graph traversal](backend/app/services/retrieval/graph_service.py#L187) · [Graph seeds](backend/app/services/retrieval/graph_seeds.py#L37) · [Path ranking](backend/app/services/retrieval/graph_path_ranking.py#L25)
 
 ```python
 for relationship, target in sorted(
@@ -129,7 +137,7 @@ for relationship, target in sorted(
 
 ## 5. Check evidence and retry when needed
 
-The evidence evaluator checks relevance and support. When it requests refinement, Corrective RAG expands terms such as `DSC` to `digital signature certificate DSC` and retrieves again. The second pass can select different chunks. The pipeline uses those chunks only when the new evidence is sufficient. [Evidence check](backend/app/services/evaluation/evidence_evaluator.py#L24) · [Query rewriting rules](backend/app/services/retrieval/rag_pipeline.py#L46)
+Python's evidence evaluator checks the highest chunk similarity and how many query terms appear in the retrieved text. It compares the resulting scores with configured thresholds. When it returns `REFINE`, Python's rewrite rules expand terms such as `DSC` to `digital signature certificate DSC` and retrieves again. The second pass can select different chunks. The pipeline uses those chunks only when the new evidence is sufficient. [Evidence check](backend/app/services/evaluation/evidence_evaluator.py#L24) · [Query rewriting rules](backend/app/services/retrieval/rag_pipeline.py#L46)
 
 ```python
 if eval_result["action"] == "REFINE":
@@ -145,7 +153,7 @@ if eval_result["action"] == "REFINE":
 
 ## 6. Render the answer and show its evidence
 
-Python assigns IDs to source spans. Groq selects IDs that answer the question. Python validates the returned JSON, maps each ID back to the stored text, and attaches numbered citations. Reviewed workflows can select their known spans locally. If Groq is rate-limited or unavailable, the app tries the other configured models and can select matching evidence locally. When it finds no suitable support, the app can abstain. [Build the prompt](backend/app/services/response/prompt_service.py#L50) · [Validate citations](backend/app/services/response/prompt_service.py#L78) · [Local selector](backend/app/services/response/prompt_service.py#L230) · [Groq client](backend/app/llm/groq_provider.py#L39)
+Python assigns IDs to source spans. Groq selects IDs that answer the question and returns JSON such as `{"selections":["1.2"]}`. Python validates the returned JSON, maps each ID back to the stored text, and attaches numbered citations. Reviewed workflows can select their known spans locally. If Groq is rate-limited or unavailable, the app tries the other configured models and can select matching evidence locally. When it finds no suitable support, the app can abstain. [Build the prompt](backend/app/services/response/prompt_service.py#L50) · [Validate citations](backend/app/services/response/prompt_service.py#L78) · [Local selector](backend/app/services/response/prompt_service.py#L230) · [Groq client](backend/app/llm/groq_provider.py#L39)
 
 ```python
 cited = {}
@@ -164,7 +172,7 @@ return lines, [chunk for _, chunk in cited.values()]
 
 ## 7. Fall back to public search or abstain
 
-**Public web fallback** can add separately cited results for eligible procurement questions without enough manual support. Only results on approved government procurement domains are accepted. Web results are never added to the manual index. Unrelated questions are refused and private queries are excluded from web search. [Public search guard](backend/app/services/retrieval/public_search.py#L39) · [Search implementation](backend/app/services/retrieval/public_search.py#L93)
+**Public web fallback** can add separately cited results for eligible procurement questions without enough manual support. Python checks the query for procurement scope and private terms before calling Bing RSS. It filters results to approved HTTPS procurement domains and requires the snippet to match query terms. Web results are never added to the manual index. Unrelated questions are refused and private queries are excluded from web search. [Public search guard](backend/app/services/retrieval/public_search.py#L39) · [Search implementation](backend/app/services/retrieval/public_search.py#L93)
 
 ## 8. Save and verify the result
 
