@@ -2,6 +2,189 @@
 
 ClarifiBids answers GePNIC procurement questions using eight local manuals in `manual/`. Bidders, foreign bidders, and department users get answers grounded in the excerpts their accounts can access. The chat shows the retrieval route, numbered sources, and graph paths when graph evidence is available.
 
+## 1. Ingest the manuals
+
+`python setup_db.py` prepares PostgreSQL, checks whether the active corpus matches the files, and builds or refreshes the index. The allowlist names all eight files. PDF extraction reads native text with pypdf and uses RapidOCR on embedded images. DOCX extraction reads paragraphs, FAQ tables, headers, footers, and embedded images. Chunks keep source metadata such as the file, page or FAQ entry, OCR locator, and audience. [Index entry point](backend/setup_db.py#L135) · [Manual allowlist](backend/app/services/ingestion/manual_corpus.py#L43) · [Extraction](backend/app/services/ingestion/manual_corpus.py#L214)
+
+### 1a. Index the eight source files
+
+`synchronize()` checks the allowlist and database before indexing. `generate_audience_manifest()` extracts the files and stores the resulting passages in memory. It sends eligible passages to Groq for audience labels. `ensure_manual_corpus()` then turns those passages into the searchable index. An existing index is reused when its files and metadata still match. [Setup and indexing calls](backend/setup_db.py#L135-L156) · [Extraction and labelling loop](backend/label_audiences.py#L124-L170)
+
+```python
+pages = PdfReader(path).pages
+for number, page in enumerate(pages, 1):
+    native = (page.extract_text() or "").strip()
+    images = []
+    for embedded in page.images:
+        extracted = ocr_image(embedded.image, engine, cache)
+```
+
+[PDF native-text and screenshot extraction](backend/app/services/ingestion/manual_corpus.py#L218-L223)
+
+### 1b. Attach audience roles and split into chunks
+
+Python checks source-specific rules and validated Groq labels before splitting. Each fragment inherits the passage's roles and keeps its page, FAQ entry, or OCR locator. `GENERAL` is available to all procurement roles. The support SOP is Admin-only. The limit is **360 BGE tokenizer tokens**, with **24 tokens of overlap** between fragments of long passages. [Audience resolution](backend/app/services/ingestion/audience_review.py#L93) · [Token boundaries and overlap](backend/app/services/ingestion/manual_corpus.py#L291-L317)
+
+```python
+for fragment in split_text(passage.content, tokenizer, 360):
+    chunks.append((passage, fragment, roles))
+```
+
+[Chunking call and role attachment](backend/app/services/ingestion/manual_corpus.py#L414-L415)
+
+### 1c. Embed each chunk locally
+
+The indexer sends the chunk text to Sentence Transformers in batches. For an FAQ fragment that does not already start with its question, it prepends the question for embedding context. BGE produces one normalized 384-dimensional vector per chunk. [Build embedding input and run the batch](backend/app/services/ingestion/manual_corpus.py#L418-L429)
+
+```python
+def embed_batch(self, texts: List[str]) -> List[List[float]]:
+    model = self._get_model()
+    embeddings = model.encode(texts, normalize_embeddings=True, batch_size=16)
+    return embeddings.tolist()
+```
+
+[BGE batch encoding](backend/app/services/embedding/embedding_service.py#L47-L50)
+
+### 1d. Publish the index to PostgreSQL
+
+The writes link each file to its chunks and each chunk to its `vector(384)` embedding. The database also creates an HNSW cosine index. The application can use an exact sort when ranking with other signals. The current corpus and base graph are published in one transaction, with superseded data retired in that transaction. [Create document row](backend/app/services/ingestion/manual_corpus.py#L458-L469) · [Write chunk and vector rows](backend/app/services/ingestion/manual_corpus.py#L493-L518) · [Vector column](backend/app/models/__init__.py#L201) · [Commit the index](backend/app/services/ingestion/manual_corpus.py#L559-L565) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
+
+```python
+session.add(chunk)
+session.add(
+    DocumentEmbedding(
+        chunk=chunk,
+        embedding=vector,
+        embedding_model=embedding_service.model_name,
+    )
+)
+```
+
+[Store an embedding beside its chunk](backend/app/services/ingestion/manual_corpus.py#L510-L517)
+
+## 2. Build the knowledge graph
+
+Python creates the document and excerpt nodes during ingestion, with `CONTAINS` and `NEXT_CHUNK` edges. The graph builder adds role nodes, topic links, and reviewed rules tied to specific source text. Groq also reads eligible native and OCR chunks and proposes topic, issue, procedure, condition, and rule nodes, plus directed edges between them. Python validates each quote, node type, and edge endpoint before publishing. Generated concepts inherit the chunk's audience.
+
+For example, **Bid Submission → REQUIRES → Department User Acceptance → SUPPORTED_BY → NDA manual, page 14**. The last edge ties the prerequisite back to the source excerpt. [Base graph](backend/app/services/ingestion/manual_corpus.py#L470) · [Groq graph extraction](backend/app/services/ingestion/llm_graph.py#L203) · [Evidence validation](backend/app/services/ingestion/llm_graph.py#L77) · [Publish nodes and edges](backend/app/services/ingestion/knowledge_ontology.py#L232)
+
+```python
+identifiers[concept.id] = identifier
+generated_count += 1
+edge(identifier, "SUPPORTED_BY", chunk_node.id)
+for role in scopes.intersection(role_nodes):
+    edge(role_nodes[role], "MAY_ACCESS", identifier)
+```
+
+[Link a generated concept to its source and authorized roles](backend/app/services/ingestion/knowledge_ontology.py#L332-L336)
+
+| Stored data | Tables |
+| --- | --- |
+| Accounts and permissions | `users`, `roles`, `user_roles`, `revoked_tokens` |
+| Manual content | `knowledge_sources` → `documents` → `document_chunks` → `document_embeddings` |
+| Query taxonomy | `query_categories`, `query_subcategories`, `query_intents` |
+| Graph | `graph_nodes` and directed `graph_edges` with source and target node IDs |
+| Chat audit | `queries`, `query_classifications`, `retrieval_runs`, `retrieved_evidence`, `evidence_evaluations`, `responses`, `response_evidence` |
+
+[Database models](backend/app/models/__init__.py#L24) · [Schema initialization](backend/setup_db.py#L21)
+
+## 3. Receive, classify, and route a question
+
+The browser sends the question to `POST /api/v1/chat/query`. FastAPI validates the text and loads the account role from the database using the bearer token. The role controls chat, retrieval, manual previews, and graph visibility. The client cannot choose its role through the query payload. [Chat endpoint](backend/app/routes/chat.py#L48) · [Authentication](backend/app/core/auth.py#L102) · [Audience filter](backend/app/services/ingestion/manual_corpus.py#L568) · [Graph visibility](backend/app/routes/graph.py#L12)
+
+```python
+rag_result: RAGResult = await rag_pipeline.execute(
+    query=req.query_text, user_role=user["role"]
+)
+```
+
+Python embeds the question, checks procurement scope, and determines its category and initial depth. Groq can classify the depth by meaning, including paraphrases. Local classification is the fallback. Verified manual workflows can route directly to their source pages. [Initial classification](backend/app/services/classification/query_understanding.py#L117) · [Groq depth classifier](backend/app/services/classification/semantic_routing.py#L37) · [Strategy selection](backend/app/services/retrieval/rag_pipeline.py#L195)
+
+## 4. Retrieve evidence with Vector, Hybrid, or Graph RAG
+
+| Route | What happens |
+| --- | --- |
+| Vector RAG | Embed the query and rank authorized chunks by cosine distance, with a small penalty for short fragments such as bare page headings. |
+| Hybrid RAG | Combine vector similarity with PostgreSQL full-text ranking. |
+| Graph RAG | Try graph retrieval for eligible questions. Groq can pick starting nodes and rank paths from supplied candidates. Python follows stored edges within a hop budget, resolves paths to authorized chunks, and combines graph and vector evidence. |
+| Reviewed workflow or comparison | Fetch supported sections by manual and page. The NDA and Stage 2 comparison requires evidence from both manuals. |
+
+For Graph RAG, Groq picks from a shortlist of existing nodes. Python follows the stored edges and records the path that led to each authorized excerpt. Groq can rerank those existing paths. It can propose new concepts during indexing, but query-time path selection uses the graph already stored in PostgreSQL. [Vector and keyword ranking](backend/app/services/retrieval/rag_pipeline.py#L105) · [Graph traversal](backend/app/services/retrieval/graph_service.py#L187) · [Graph seeds](backend/app/services/retrieval/graph_seeds.py#L37) · [Path ranking](backend/app/services/retrieval/graph_path_ranking.py#L25)
+
+```python
+for relationship, target in sorted(
+    graph[identifier], key=lambda pair: (pair[0], names[pair[1]])
+):
+    if target not in ancestors:
+        hop = {
+            "from": names[identifier],
+            "relationship": relationship,
+            "to": names[target],
+        }
+
+        queue.append((target, path + [hop], ancestors | {target}))
+```
+
+[Build the next hop from a stored directed edge](backend/app/services/retrieval/graph_service.py#L433-L443)
+
+## 5. Check evidence and retry when needed
+
+The evidence evaluator checks relevance and support. When it requests refinement, Corrective RAG expands terms such as `DSC` to `digital signature certificate DSC` and retrieves again. The second pass can select different chunks. The pipeline uses those chunks only when the new evidence is sufficient. [Evidence check](backend/app/services/evaluation/evidence_evaluator.py#L24) · [Query rewriting rules](backend/app/services/retrieval/rag_pipeline.py#L46)
+
+```python
+if eval_result["action"] == "REFINE":
+    refined = refine_query(query)
+    if refined != query or strategy == "VECTOR_RAG":
+        strategy += " + CORRECTIVE"
+        second = await self.retrieve_chunks(
+            refined, user_role=user_role, top_k=settings.TOP_K
+        )
+```
+
+[Corrective retrieval branch](backend/app/services/retrieval/rag_pipeline.py#L485-L491)
+
+## 6. Render the answer and show its evidence
+
+Python assigns IDs to source spans. Groq selects IDs that answer the question. Python validates the returned JSON, maps each ID back to the stored text, and attaches numbered citations. Reviewed workflows can select their known spans locally. If Groq is rate-limited or unavailable, the app tries the other configured models and can select matching evidence locally. When it finds no suitable support, the app can abstain. [Build the prompt](backend/app/services/response/prompt_service.py#L50) · [Validate citations](backend/app/services/response/prompt_service.py#L78) · [Local selector](backend/app/services/response/prompt_service.py#L230) · [Groq client](backend/app/llm/groq_provider.py#L39)
+
+```python
+cited = {}
+lines = []
+for key in dict.fromkeys(keys):
+    line, chunk = allowed[key]
+    citation = cited.setdefault(chunk["chunk_id"], (len(cited) + 1, chunk))
+    lines.append(f"{line} [{citation[0]}]")
+return lines, [chunk for _, chunk in cited.values()]
+```
+
+[Resolve selected span IDs and number their citations](backend/app/services/response/prompt_service.py#L94-L100)
+
+- **Quick Preview** opens the exact cited excerpt. Full-file access requires permission to see the whole manual. [Manual preview](backend/app/routes/documents.py#L106) · [Full-file access](backend/app/routes/documents.py#L75)
+- **Knowledge Graph → Query path** shows the latest question's cited paths or the available retrieved paths. **Browse graph** shows the role-filtered graph with node search and relationship navigation. [Graph modal](frontend/src/components/KnowledgeGraphModal.tsx#L222)
+
+## 7. Fall back to public search or abstain
+
+**Public web fallback** can add separately cited results for eligible procurement questions without enough manual support. Only results on approved government procurement domains are accepted. Web results are never added to the manual index. Unrelated questions are refused and private queries are excluded from web search. [Public search guard](backend/app/services/retrieval/public_search.py#L39) · [Search implementation](backend/app/services/retrieval/public_search.py#L93)
+
+## 8. Save and verify the result
+
+**Audit records** store the role, route, evidence checks, response, and selected chunk references. [Audit writer](backend/app/services/retrieval/query_audit.py#L18)
+
+### Run the benchmark and smoke checks
+
+Run these commands from `backend/` after activating its virtual environment.
+
+```sh
+python -m pytest -q
+python -m app.services.evaluation.manual_evaluation --k 4
+```
+
+The benchmark runs 30 labelled question–role cases through vector, keyword-plus-vector, graph-only, and graph-plus-vector retrieval. Precision@K measures the share of retrieved items matching expected locations. Recall@K measures the share of expected locations retrieved. MRR averages the inverse rank of the first match. Faithfulness checks cited text against its source, and correctness checks labelled facts and abstentions. The default answer selector is local. Add `--answers` to test Groq selection. The benchmark is available to Admin via `POST /api/v1/evaluation/run-benchmark?k=4`. [Labelled queries](backend/app/services/evaluation/manual_evaluation.py#L36) · [Retrieval metrics](backend/app/services/evaluation/manual_evaluation.py#L210) · [Answer metrics](backend/app/services/evaluation/manual_evaluation.py#L228) · [Benchmark API](backend/app/routes/evaluation.py#L10)
+
+From `frontend/`, run `npm run lint` and `npm run build`. In the browser, try the date and time format, the department account-mapping spreadsheet, and a multi-hop bid-opener decryption question. Open a citation and the query path, then try an unrelated question to check the scope guard.
+
+If `/api/v1/health` reports `not_ready`, rerun `python setup_db.py` and check that the database and eight manuals are available. To resume graph extraction alone, run `python setup_db.py --extract-graph`. Successful batches are cached. Frequent queries or ingestion batches can trigger Groq HTTP 429 responses. The provider respects model cooldowns and uses eligible fallback models. [Setup CLI](backend/setup_db.py#L172) · [Rate-limit handling](backend/app/llm/groq_provider.py#L144)
+
 ## Quick start with Docker Compose
 
 Install Docker with Compose and start Docker. The stack provides PostgreSQL with pgvector, the API, and the frontend. [Docker Compose setup](https://docs.docker.com/compose/install/)
@@ -69,86 +252,6 @@ Create a Bidder account on the sign-in page. To provision another role, run the 
 ```sh
 python manage_account.py department_demo "Department User"
 ```
-
-## 1. Ingest the manuals
-
-`python setup_db.py` prepares PostgreSQL, checks whether the active corpus matches the files, and builds or refreshes the index. The allowlist names all eight files. PDF extraction reads native text with pypdf and uses RapidOCR on embedded images. DOCX extraction reads paragraphs, FAQ tables, headers, footers, and embedded images. Chunks keep source metadata such as the file, page or FAQ entry, OCR locator, and audience. [Index entry point](backend/setup_db.py#L135) · [Manual allowlist](backend/app/services/ingestion/manual_corpus.py#L43) · [Extraction](backend/app/services/ingestion/manual_corpus.py#L214)
-
-**Label, split, embed, and store**
-
-1. **Label.** Groq proposes roles for extracted passages and returns supporting quotes. Python validates the quote and checks the permitted audience for the manual. Source-specific rules cover known cases, and unresolved passages receive a reviewed scope. A role can be shared by several audiences, and `GENERAL` is visible to all procurement roles. The internal support SOP is Admin-only.
-2. **Split.** The indexer passes each passage to `split_text(..., tokenizer, 360)`. This limits each chunk to 360 BGE tokenizer tokens. Successive fragments of long passages overlap by 24 tokens. The splitter looks for a sentence or line boundary before falling back to the token limit.
-3. **Embed.** Sentence Transformers runs BGE locally and produces normalized 384-dimensional vectors. Each vector is stored with its chunk in PostgreSQL using `vector(384)`. The schema creates an HNSW cosine index. Role-filtered ranked queries can use an exact sort when combining cosine similarity with other ranking signals.
-4. **Publish.** The indexer publishes documents, chunks, embeddings, and base graph records in one transaction. Prior corpus rows are retired after the new index is ready. Health checks validate the active index against the current source files.
-
-```python
-for fragment in split_text(passage.content, tokenizer, 360):
-    chunks.append((passage, fragment, roles))
-```
-
-[Groq labelling](backend/label_audiences.py#L175) · [Audience rules](backend/app/services/ingestion/audience_review.py#L93) · [Chunking](backend/app/services/ingestion/manual_corpus.py#L291) · [Embeddings](backend/app/services/embedding/embedding_service.py#L47) · [Vector column](backend/app/models/__init__.py#L201) · [Publish transaction](backend/app/services/ingestion/manual_corpus.py#L363) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
-
-## 2. Build the knowledge graph
-
-Python creates the document and excerpt nodes during ingestion, with `CONTAINS` and `NEXT_CHUNK` edges. The graph builder adds role nodes, topic links, and reviewed rules tied to specific source text. Groq also reads eligible native and OCR chunks and proposes topic, issue, procedure, condition, and rule nodes, plus directed edges between them. Python validates each quote, node type, and edge endpoint before publishing. Generated concepts inherit the chunk's audience.
-
-For example, **Bid Submission → REQUIRES → Department User Acceptance → SUPPORTED_BY → NDA manual, page 14**. The last edge ties the prerequisite back to the source excerpt. [Base graph](backend/app/services/ingestion/manual_corpus.py#L470) · [Groq graph extraction](backend/app/services/ingestion/llm_graph.py#L203) · [Evidence validation](backend/app/services/ingestion/llm_graph.py#L77) · [Publish nodes and edges](backend/app/services/ingestion/knowledge_ontology.py#L232)
-
-| Stored data | Tables |
-| --- | --- |
-| Accounts and permissions | `users`, `roles`, `user_roles`, `revoked_tokens` |
-| Manual content | `knowledge_sources` → `documents` → `document_chunks` → `document_embeddings` |
-| Query taxonomy | `query_categories`, `query_subcategories`, `query_intents` |
-| Graph | `graph_nodes` and directed `graph_edges` with source and target node IDs |
-| Chat audit | `queries`, `query_classifications`, `retrieval_runs`, `retrieved_evidence`, `evidence_evaluations`, `responses`, `response_evidence` |
-
-[Database models](backend/app/models/__init__.py#L24) · [Schema initialization](backend/setup_db.py#L21)
-
-## 3. Receive, classify, and route a question
-
-The browser sends the question to `POST /api/v1/chat/query`. FastAPI validates the text and loads the account role from the database using the bearer token. The role controls chat, retrieval, manual previews, and graph visibility. The client cannot choose its role through the query payload. [Chat endpoint](backend/app/routes/chat.py#L48) · [Authentication](backend/app/core/auth.py#L102) · [Audience filter](backend/app/services/ingestion/manual_corpus.py#L568) · [Graph visibility](backend/app/routes/graph.py#L12)
-
-```python
-rag_result: RAGResult = await rag_pipeline.execute(
-    query=req.query_text, user_role=user["role"]
-)
-```
-
-Python embeds the question, checks procurement scope, and determines its category and initial depth. Groq can classify the depth by meaning, including paraphrases. Local classification is the fallback. Verified manual workflows can route directly to their source pages. [Initial classification](backend/app/services/classification/query_understanding.py#L117) · [Groq depth classifier](backend/app/services/classification/semantic_routing.py#L37) · [Strategy selection](backend/app/services/retrieval/rag_pipeline.py#L195)
-
-| Route | What happens |
-| --- | --- |
-| Vector RAG | Embed the query and rank authorized chunks by cosine distance, with a small penalty for short fragments such as bare page headings. |
-| Hybrid RAG | Combine vector similarity with PostgreSQL full-text ranking. |
-| Graph RAG | Try graph retrieval for eligible questions. Groq can pick starting nodes and rank paths from supplied candidates. Python follows stored edges within a hop budget, resolves paths to authorized chunks, and combines graph and vector evidence. |
-| Reviewed workflow or comparison | Fetch supported sections by manual and page. The NDA and Stage 2 comparison requires evidence from both manuals. |
-| Corrective RAG | If the first pass needs refinement, expand terms such as `DSC` to `digital signature certificate DSC` and retrieve again. The second pass can change the retrieved chunks. It replaces the first pass only if the evidence check passes. |
-
-[Vector and keyword ranking](backend/app/services/retrieval/rag_pipeline.py#L105) · [Graph traversal](backend/app/services/retrieval/graph_service.py#L187) · [Graph seeds](backend/app/services/retrieval/graph_seeds.py#L37) · [Path ranking](backend/app/services/retrieval/graph_path_ranking.py#L25) · [Corrective rewrite](backend/app/services/retrieval/rag_pipeline.py#L46) · [Evidence check](backend/app/services/evaluation/evidence_evaluator.py#L24)
-
-## 4. Render the answer and show its evidence
-
-Python assigns IDs to source spans. Groq selects IDs that answer the question. Python validates the returned JSON, maps each ID back to the stored text, and attaches numbered citations. Reviewed workflows can select their known spans locally. If Groq is rate-limited or unavailable, the app tries the other configured models and can select matching evidence locally. When it finds no suitable support, the app can abstain. [Build the prompt](backend/app/services/response/prompt_service.py#L50) · [Validate citations](backend/app/services/response/prompt_service.py#L78) · [Local selector](backend/app/services/response/prompt_service.py#L230) · [Groq client](backend/app/llm/groq_provider.py#L39)
-
-- **Quick Preview** opens the exact cited excerpt. Full-file access requires permission to see the whole manual. [Manual preview](backend/app/routes/documents.py#L106) · [Full-file access](backend/app/routes/documents.py#L75)
-- **Knowledge Graph → Query path** shows the latest question's cited paths or the available retrieved paths. **Browse graph** shows the role-filtered graph with node search and relationship navigation. [Graph modal](frontend/src/components/KnowledgeGraphModal.tsx#L222)
-- **Public web fallback** can add separately cited results for eligible procurement questions without enough manual support. Only results on approved government procurement domains are accepted. Web results are never added to the manual index. Unrelated questions are refused and private queries are excluded from web search. [Public search guard](backend/app/services/retrieval/public_search.py#L39) · [Search implementation](backend/app/services/retrieval/public_search.py#L93)
-- **Audit records** store the role, route, evidence checks, response, and selected chunk references. [Audit writer](backend/app/services/retrieval/query_audit.py#L18)
-
-## 5. Verify and maintain the app
-
-Run these commands from `backend/` after activating its virtual environment.
-
-```sh
-python -m pytest -q
-python -m app.services.evaluation.manual_evaluation --k 4
-```
-
-The benchmark runs 30 labelled question–role cases through vector, keyword-plus-vector, graph-only, and graph-plus-vector retrieval. Precision@K measures the share of retrieved items matching expected locations. Recall@K measures the share of expected locations retrieved. MRR averages the inverse rank of the first match. Faithfulness checks cited text against its source, and correctness checks labelled facts and abstentions. The default answer selector is local. Add `--answers` to test Groq selection. The benchmark is available to Admin via `POST /api/v1/evaluation/run-benchmark?k=4`. [Labelled queries](backend/app/services/evaluation/manual_evaluation.py#L36) · [Retrieval metrics](backend/app/services/evaluation/manual_evaluation.py#L210) · [Answer metrics](backend/app/services/evaluation/manual_evaluation.py#L228) · [Benchmark API](backend/app/routes/evaluation.py#L10)
-
-From `frontend/`, run `npm run lint` and `npm run build`. In the browser, try the date and time format, the department account-mapping spreadsheet, and a multi-hop bid-opener decryption question. Open a citation and the query path, then try an unrelated question to check the scope guard.
-
-If `/api/v1/health` reports `not_ready`, rerun `python setup_db.py` and check that the database and eight manuals are available. To resume graph extraction alone, run `python setup_db.py --extract-graph`. Successful batches are cached. Frequent queries or ingestion batches can trigger Groq HTTP 429 responses. The provider respects model cooldowns and uses eligible fallback models. [Setup CLI](backend/setup_db.py#L172) · [Rate-limit handling](backend/app/llm/groq_provider.py#L144)
 
 ## Where to look in the project
 
