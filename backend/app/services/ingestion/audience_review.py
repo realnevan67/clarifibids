@@ -2,10 +2,14 @@
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
-REVIEW_FILE = Path(__file__).resolve().parents[3] / "audience_reviews.json"
+DATA_DIR = Path(
+    os.environ.get("CLARIFIBIDS_DATA_DIR") or Path(__file__).resolve().parents[3]
+)
+REVIEW_FILE = DATA_DIR / "audience_reviews.json"
 BUSINESS_AUDIENCES = frozenset({"Bidder", "Foreign Bidder", "Department User"})
 VALID_LABELS = BUSINESS_AUDIENCES | {"GENERAL", "ADMIN"}
 

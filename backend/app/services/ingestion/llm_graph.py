@@ -7,17 +7,17 @@ import logging
 import re
 from collections import defaultdict
 from itertools import zip_longest
-from pathlib import Path
 from typing import Literal
 
 from app.core.database import AsyncSessionLocal
 from app.llm.groq_provider import get_llm_provider
 from app.models import Document, DocumentChunk
+from app.services.ingestion.audience_review import DATA_DIR
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
-CACHE_PATH = Path(__file__).resolve().parents[3] / "graph_extractions.json"
+CACHE_PATH = DATA_DIR / "graph_extractions.json"
 KINDS = Literal["TOPIC", "ISSUE", "PROCEDURE", "CONDITION", "RULE"]
 RELATIONSHIPS = (
     "PRECEDES",

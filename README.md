@@ -2,7 +2,36 @@
 
 ClarifiBids answers GePNIC procurement questions using eight local manuals in `manual/`. Bidders, foreign bidders, and department users get answers grounded in the excerpts their accounts can access. The chat shows the retrieval route, numbered sources, and graph paths when graph evidence is available.
 
-## Run locally
+## Quick start with Docker Compose
+
+Install Docker with Compose and start Docker. The stack provides PostgreSQL with pgvector, the API, and the frontend. [Docker Compose setup](https://docs.docker.com/compose/install/)
+
+```sh
+git clone https://github.com/realnevan67/clarifibids.git
+cd clarifibids
+cp .env.example .env
+```
+
+On PowerShell, use `Copy-Item .env.example .env` for the last command. Fill in `GROQ_API_KEY`, `JWT_SECRET`, and `POSTGRES_PASSWORD` in the root `.env`. Use a unique random value for each of the last two. Run `python -c "import secrets; print(secrets.token_urlsafe(32))"` twice if Python is available, or use a password manager that can generate URL-safe values.
+
+Put the eight authorized source files in `manual/` at the repository root, or set `CLARIFIBIDS_MANUAL_DIR` to an existing folder in `.env`. Use the filenames in the [manual allowlist](backend/app/services/ingestion/manual_corpus.py#L43). Share the source folder separately with people authorized to receive all eight files, including the internal SOP.
+
+If you received `clarifibids-manuals.zip`, extract it at the repository root. The archive already contains the `manual/` directory. The setup script reads those files and writes the chunks, embeddings, and graph to the new local database.
+
+```sh
+docker compose up --build -d
+```
+
+Open [ClarifiBids](http://127.0.0.1:5173/) and create a Bidder account. Set `CLARIFIBIDS_PORT` if port 5173 is busy. The first start downloads models and builds the local corpus from the source files. Compose waits for indexing before opening the app, then runs Groq graph enrichment separately. The database, label cache, graph cache, and embedding model cache persist across starts. [Service definitions](compose.yaml)
+
+| Task | Command |
+| --- | --- |
+| Follow indexing and graph progress | `docker compose logs -f index graph` |
+| Resume graph enrichment after a rate limit | `docker compose up -d graph` |
+| Provision a department account | `docker compose exec api python manage_account.py department_demo "Department User"` |
+| Stop the stack and keep data | `docker compose down` |
+
+## Run locally without Docker
 
 Use Python 3.12, Node.js compatible with the checked-in Vite version, and PostgreSQL with the pgvector extension installed. Create a database named `clarifibids_db` or use an existing database dedicated to this app. The app's database account needs permission to create tables and indexes. If it cannot install extensions, have the database owner run `CREATE EXTENSION IF NOT EXISTS vector;` in that database.
 
@@ -43,7 +72,7 @@ python manage_account.py department_demo "Department User"
 
 ## 1. Ingest the manuals
 
-`python setup_db.py` prepares PostgreSQL, checks whether the active corpus matches the files, and builds or refreshes the index. The allowlist names all eight files. PDF extraction reads native text with pypdf and uses RapidOCR on embedded images. DOCX extraction reads paragraphs, FAQ tables, headers, footers, and embedded images. Chunks keep source metadata such as the file, page or FAQ entry, OCR locator, and audience. [Index entry point](backend/setup_db.py#L133) · [Manual allowlist](backend/app/services/ingestion/manual_corpus.py#L43) · [Extraction](backend/app/services/ingestion/manual_corpus.py#L214)
+`python setup_db.py` prepares PostgreSQL, checks whether the active corpus matches the files, and builds or refreshes the index. The allowlist names all eight files. PDF extraction reads native text with pypdf and uses RapidOCR on embedded images. DOCX extraction reads paragraphs, FAQ tables, headers, footers, and embedded images. Chunks keep source metadata such as the file, page or FAQ entry, OCR locator, and audience. [Index entry point](backend/setup_db.py#L135) · [Manual allowlist](backend/app/services/ingestion/manual_corpus.py#L43) · [Extraction](backend/app/services/ingestion/manual_corpus.py#L214)
 
 **Label, split, embed, and store**
 
@@ -57,7 +86,7 @@ for fragment in split_text(passage.content, tokenizer, 360):
     chunks.append((passage, fragment, roles))
 ```
 
-[Groq labelling](backend/label_audiences.py#L175) · [Audience rules](backend/app/services/ingestion/audience_review.py#L89) · [Chunking](backend/app/services/ingestion/manual_corpus.py#L291) · [Embeddings](backend/app/services/embedding/embedding_service.py#L47) · [Vector column](backend/app/models/__init__.py#L201) · [Publish transaction](backend/app/services/ingestion/manual_corpus.py#L363) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
+[Groq labelling](backend/label_audiences.py#L175) · [Audience rules](backend/app/services/ingestion/audience_review.py#L93) · [Chunking](backend/app/services/ingestion/manual_corpus.py#L291) · [Embeddings](backend/app/services/embedding/embedding_service.py#L47) · [Vector column](backend/app/models/__init__.py#L201) · [Publish transaction](backend/app/services/ingestion/manual_corpus.py#L363) · [Readiness check](backend/app/services/ingestion/manual_corpus.py#L597)
 
 ## 2. Build the knowledge graph
 
@@ -73,7 +102,7 @@ For example, **Bid Submission → REQUIRES → Department User Acceptance → SU
 | Graph | `graph_nodes` and directed `graph_edges` with source and target node IDs |
 | Chat audit | `queries`, `query_classifications`, `retrieval_runs`, `retrieved_evidence`, `evidence_evaluations`, `responses`, `response_evidence` |
 
-[Database models](backend/app/models/__init__.py#L24) · [Schema initialization](backend/setup_db.py#L19)
+[Database models](backend/app/models/__init__.py#L24) · [Schema initialization](backend/setup_db.py#L21)
 
 ## 3. Receive, classify, and route a question
 
@@ -119,7 +148,7 @@ The benchmark runs 30 labelled question–role cases through vector, keyword-plu
 
 From `frontend/`, run `npm run lint` and `npm run build`. In the browser, try the date and time format, the department account-mapping spreadsheet, and a multi-hop bid-opener decryption question. Open a citation and the query path, then try an unrelated question to check the scope guard.
 
-If `/api/v1/health` reports `not_ready`, rerun `python setup_db.py` and check that the database and eight manuals are available. To resume graph extraction alone, run `python setup_db.py --extract-graph`. Successful batches are cached. Frequent queries or ingestion batches can trigger Groq HTTP 429 responses. The provider respects model cooldowns and uses eligible fallback models. [Setup CLI](backend/setup_db.py#L161) · [Rate-limit handling](backend/app/llm/groq_provider.py#L144)
+If `/api/v1/health` reports `not_ready`, rerun `python setup_db.py` and check that the database and eight manuals are available. To resume graph extraction alone, run `python setup_db.py --extract-graph`. Successful batches are cached. Frequent queries or ingestion batches can trigger Groq HTTP 429 responses. The provider respects model cooldowns and uses eligible fallback models. [Setup CLI](backend/setup_db.py#L172) · [Rate-limit handling](backend/app/llm/groq_provider.py#L144)
 
 ## Where to look in the project
 

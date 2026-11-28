@@ -5,6 +5,8 @@ from app.models import QueryCategory, Role
 from app.services.ingestion.audience_review import REVIEW_FILE, load_audience_review
 from app.services.ingestion.knowledge_ontology import synchronize_ontology
 from app.services.ingestion.manual_corpus import (
+    MANUAL_AUDIENCES,
+    MANUAL_DIR,
     corpus_ready,
     ensure_manual_corpus,
     refresh_source_audiences,
@@ -130,10 +132,18 @@ async def extract_and_refresh_graph(limit=None, filename=None):
         await refresh_ontology()
 
 
-async def synchronize():
+async def synchronize(*, build_graph=True):
+    missing = sorted(
+        name for name in MANUAL_AUDIENCES if not (MANUAL_DIR / name).is_file()
+    )
+    if missing:
+        raise RuntimeError(
+            f"Missing source files in {MANUAL_DIR}: {', '.join(missing)}"
+        )
     await ensure_database_initialized()
     if load_audience_review() and await corpus_ready():
-        await extract_and_refresh_graph()
+        if build_graph:
+            await extract_and_refresh_graph()
         return
 
     from label_audiences import generate_audience_manifest
@@ -155,7 +165,8 @@ async def synchronize():
     logger.info(
         "Published %s Groq labels. %s passages have no audience.", labelled, unlabelled
     )
-    await extract_and_refresh_graph()
+    if build_graph:
+        await extract_and_refresh_graph()
 
 
 if __name__ == "__main__":
@@ -167,12 +178,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Synchronize the eight-manual knowledge base."
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--ontology-only",
         action="store_true",
         help="Generate reviewed graph relationships from the current index.",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--extract-graph",
         action="store_true",
         help="Extract graph facts from the current index.",
@@ -183,10 +195,15 @@ if __name__ == "__main__":
         help="Maximum number of uncached excerpts for --extract-graph.",
     )
     parser.add_argument("--file", help="One indexed manual for --extract-graph.")
-    parser.add_argument(
+    mode.add_argument(
         "--refresh-audiences",
         action="store_true",
         help="Apply source-verified audience corrections to the active index.",
+    )
+    mode.add_argument(
+        "--index-only",
+        action="store_true",
+        help="Publish the manual index and base graph before running enrichment separately.",
     )
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
@@ -204,4 +221,4 @@ if __name__ == "__main__":
             f"Published {asyncio.run(refresh_ontology())} reviewed knowledge entities."
         )
     else:
-        asyncio.run(synchronize())
+        asyncio.run(synchronize(build_graph=not args.index_only))
